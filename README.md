@@ -40,3 +40,11 @@ sudo firewall-cmd --permanent --add-port=9000-9010/udp && sudo firewall-cmd --re
 
 ### Arch / CachyOS
 Um `PKGBUILD` base está disponível em `packaging/arch/PKGBUILD`.
+
+## Apoie o projeto
+
+Se o **Parsec OLE** te ajudou e você quiser apoiar o desenvolvimento contínuo:
+
+- **Pix (chave aleatória):** `b725cb47-ebfd-4905-ab13-2f1cac3601ca`
+- **Nome:** Iarley de Jesus Santos
+- **Banco:** Nubank
