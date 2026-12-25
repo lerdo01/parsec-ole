@@ -23,6 +23,8 @@ Fork experimental do [Open-Parsec-for-Linux](https://github.com/cottarts/Open-Pa
 ## Instalação
 
 ```sh
+git clone https://github.com/lerdo01/parsec-ole.git
+cd parsec-ole
 ./install.sh --check   # verifica plataforma e GPU sem alterar nada
 ./install.sh           # instala dependências, serviço systemd, atalho no menu e faz login
 ```

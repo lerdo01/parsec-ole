@@ -1,10 +1,10 @@
-# Maintainer: Your Name <you@example.com>
+# Maintainer: Iarley de Jesus Santos
 pkgname=parsec-ole
 pkgver=0.2.0
 pkgrel=1
 pkgdesc="Parsec OLE (Open Linux Edition) - experimental Linux host for Parsec clients"
 arch=('x86_64')
-url="https://github.com/SEU-USUARIO/parsec-ole"
+url="https://github.com/lerdo01/parsec-ole"
 license=('MIT' 'GPL3')
 depends=(
   'polkit'

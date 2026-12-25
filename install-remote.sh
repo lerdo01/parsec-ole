@@ -3,7 +3,7 @@
 # Update REPO below to point to your GitHub fork.
 set -eu
 
-REPO="${PARSEC_OLE_REPO:-SEU-USUARIO/parsec-ole}"
+REPO="${PARSEC_OLE_REPO:-lerdo01/parsec-ole}"
 VERSION="${PARSEC_OLE_VERSION:-0.2.0}"
 ARCHIVE="parsec-ole-${VERSION}-linux-x86_64.tar.gz"
 URL="https://github.com/${REPO}/releases/download/v${VERSION}/${ARCHIVE}"
