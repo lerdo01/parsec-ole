@@ -1,0 +1,227 @@
+/*
+ * Open Parsec - Tema GTK (baseado no seu HTML)
+ * Para mudar as cores manualmente, edite apenas os valores @define-color abaixo
+ * e reabra a janela do Open Parsec.
+ */
+
+@define-color bg_window         #0D1510;
+@define-color bg_surface_low    #161D18;
+@define-color bg_surface        #1A211C;
+@define-color bg_surface_high   #242C27;
+@define-color bg_surface_hover  #2F3731;
+@define-color bg_log            #08100B;
+
+@define-color border_color      #2C3830;
+
+@define-color primary           #4BF0A8;
+@define-color primary_container #19D38E;
+@define-color on_primary        #003822;
+
+@define-color badge_ok_bg       #1A5339;
+@define-color badge_ok_fg       #B5F0CC;
+
+@define-color danger_bg         #93000A;
+@define-color danger_fg         #FFDAD6;
+
+@define-color text_main         #DCE5DC;
+@define-color text_dim          #BBCABE;
+@define-color text_warn         #F59E0B;
+
+/* Janela principal */
+window, .main {
+    background: @bg_window;
+    color: @text_main;
+}
+
+/* HeaderBar */
+headerbar {
+    background: @bg_surface_low;
+    border-bottom: 1px solid @border_color;
+    box-shadow: none;
+    padding: 4px 8px;
+}
+
+/* Barra lateral */
+stacksidebar, stacksidebar list {
+    background: @bg_surface_low;
+    border-right: 1px solid @border_color;
+}
+
+stacksidebar row {
+    padding: 11px 16px;
+    color: @text_main;
+    background: @bg_surface;
+    border: 1px solid @border_color;
+    border-radius: 10px;
+    margin: 4px 10px;
+}
+
+stacksidebar row:hover {
+    background: @bg_surface_high;
+}
+
+stacksidebar row:selected {
+    background: @primary_container;
+    color: @on_primary;
+    border-color: @primary_container;
+    font-weight: 600;
+}
+
+/* Cartoes */
+.card {
+    background: @bg_surface_low;
+    border: 1px solid @border_color;
+    border-radius: 12px;
+    padding: 20px;
+}
+
+.inset {
+    background: @bg_surface;
+    border: 1px solid @border_color;
+    border-radius: 10px;
+    padding: 14px;
+}
+
+/* Caixas de metricas */
+.metric-box {
+    background: @bg_surface;
+    border: 1px solid @border_color;
+    border-radius: 10px;
+    padding: 12px 14px;
+}
+
+/* Badges */
+.badge-ok {
+    background: @badge_ok_bg;
+    color: @badge_ok_fg;
+    border-radius: 999px;
+    padding: 2px 10px;
+    font-size: 12px;
+    font-weight: 600;
+}
+
+.badge-off {
+    background: @danger_bg;
+    color: @danger_fg;
+    border-radius: 999px;
+    padding: 2px 10px;
+    font-size: 12px;
+    font-weight: 600;
+}
+
+/* Tipografia */
+.title   { font-size: 20px; font-weight: 700; }
+.heading { font-size: 15px; font-weight: 600; }
+.dim     { color: @text_dim; }
+.value   { font-size: 22px; font-weight: 600; color: @primary; }
+.ok      { color: @primary; }
+.warn    { color: @text_warn; }
+.off     { color: @danger_fg; }
+
+/* Botoes */
+button:not(.titlebutton) {
+    background: @bg_surface_high;
+    color: @text_main;
+    border: 1px solid @border_color;
+    box-shadow: none;
+    padding: 7px 14px;
+    border-radius: 10px;
+}
+
+button:not(.titlebutton):hover {
+    background: @bg_surface_hover;
+}
+
+button.primary {
+    background: @primary_container;
+    color: @on_primary;
+    border-color: @primary_container;
+    font-weight: 600;
+}
+
+button.primary:hover {
+    background: @primary;
+    border-color: @primary;
+}
+
+button.danger-btn {
+    background: @danger_bg;
+    color: @danger_fg;
+    border-color: @danger_bg;
+}
+
+button.danger-btn:hover {
+    opacity: 0.9;
+}
+
+button.danger {
+    color: @danger_fg;
+}
+
+/* Botoes nativos da barra de titulo ficam gerenciados pelo tema do sistema */
+
+/* Log e barra de alteracoes */
+textview, textview text {
+    background: @bg_log;
+    color: @text_main;
+    font-family: monospace;
+    font-size: 11px;
+}
+
+infobar revealer > box {
+    background: @badge_ok_bg;
+    color: @badge_ok_fg;
+}
+
+/* Painel lateral direito: Clientes conectados */
+.sessions-panel {
+    background: @bg_surface_low;
+    border-left: 1px solid @border_color;
+    padding: 18px 16px;
+}
+
+/* Barra de navegacao inferior */
+.bottom-bar {
+    background: @bg_surface_low;
+    border-top: 1px solid @border_color;
+    padding: 8px 16px;
+}
+
+.nav-brand {
+    font-size: 15px;
+    font-weight: 700;
+    color: @text_main;
+}
+
+button.nav-btn {
+    background: @bg_surface;
+    color: @text_dim;
+    border: 1px solid @border_color;
+    border-radius: 10px;
+    padding: 8px 14px;
+}
+
+button.nav-btn:hover {
+    background: @bg_surface_high;
+    color: @text_main;
+}
+
+button.nav-btn.nav-active {
+    background: @primary_container;
+    color: @on_primary;
+    border-color: @primary_container;
+}
+
+button.nav-quit {
+    background: transparent;
+    color: @danger_fg;
+    border: 1px solid transparent;
+    border-radius: 10px;
+    padding: 6px 12px;
+    font-weight: 600;
+}
+
+button.nav-quit:hover {
+    background: @danger_bg;
+    border-color: @danger_bg;
+}

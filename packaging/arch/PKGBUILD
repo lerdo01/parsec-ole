@@ -1,0 +1,58 @@
+# Maintainer: Your Name <you@example.com>
+pkgname=parsec-ole
+pkgver=0.2.0
+pkgrel=1
+pkgdesc="Parsec OLE (Open Linux Edition) - experimental Linux host for Parsec clients"
+arch=('x86_64')
+url="https://github.com/SEU-USUARIO/parsec-ole"
+license=('MIT' 'GPL3')
+depends=(
+  'polkit'
+  'python'
+  'python-gobject'
+  'gtk3'
+  'libayatana-appindicator'
+  'desktop-file-utils'
+  'vulkan-icd-loader'
+  'libglvnd'
+  'mesa'
+  'libpulse'
+  'opus'
+  'openssl'
+  'ca-certificates'
+  'libva'
+)
+makedepends=('rust' 'pkgconf')
+source=("${pkgname}-${pkgver}.tar.gz")
+sha256sums=('SKIP')
+
+build() {
+  cd "${srcdir}/open-parsec-${pkgver}"
+  sh scripts/build-openparsec.sh release
+}
+
+package() {
+  cd "${srcdir}/open-parsec-${pkgver}"
+  install -d "${pkgdir}/opt/open-parsec/bin" \
+             "${pkgdir}/opt/open-parsec/apps/control/assets" \
+             "${pkgdir}/usr/local/bin" \
+             "${pkgdir}/usr/local/libexec" \
+             "${pkgdir}/usr/share/applications" \
+             "${pkgdir}/usr/share/icons/hicolor/256x256/apps" \
+             "${pkgdir}/usr/share/polkit-1/actions" \
+             "${pkgdir}/etc/systemd/system" \
+             "${pkgdir}/etc/systemd/user"
+
+  install -m 755 bin/open-parsecd bin/open-parsec-probe "${pkgdir}/opt/open-parsec/bin/"
+  install -m 755 open-parsec "${pkgdir}/opt/open-parsec/"
+  install -m 644 apps/control/*.py apps/control/*.html apps/control/*.js apps/control/*.css "${pkgdir}/opt/open-parsec/apps/control/"
+  install -m 644 apps/control/assets/* "${pkgdir}/opt/open-parsec/apps/control/assets/"
+  install -m 644 apps/control/assets/openparsec.png "${pkgdir}/usr/share/icons/hicolor/256x256/apps/org.openparsec.Desktop.png"
+  install -m 644 packaging/openparsec/org.openparsec.Desktop.desktop "${pkgdir}/usr/share/applications/"
+  install -m 755 packaging/openparsec/openparsec-apply "${pkgdir}/usr/local/libexec/openparsec-apply"
+  install -m 644 packaging/openparsec/org.openparsec.apply.policy "${pkgdir}/usr/share/polkit-1/actions/"
+  install -m 755 scripts/open-parsec-login.py "${pkgdir}/usr/local/bin/open-parsec-login"
+  install -m 644 packaging/openparsec/open-parsecd.service "${pkgdir}/etc/systemd/system/"
+  install -m 644 packaging/openparsec/open-parsec-session.service "${pkgdir}/etc/systemd/user/"
+  ln -sf /opt/open-parsec/open-parsec "${pkgdir}/usr/local/bin/open-parsec"
+}

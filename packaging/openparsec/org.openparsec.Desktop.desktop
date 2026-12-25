@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Parsec OLE
+Comment=Open Linux Edition host and Parsec OLE settings
+Exec=/usr/bin/python3 /opt/open-parsec/apps/control/desktop_app.py
+Icon=org.openparsec.Desktop
+Terminal=false
+Categories=Network;RemoteAccess;
+StartupNotify=false
+StartupWMClass=org.openparsec.Desktop

@@ -1,0 +1,338 @@
+#!/usr/bin/python3 -I
+"""Open Parsec: apply the owner's settings and manage the service, as root.
+
+Run through pkexec only. It never runs code from the user's home: it reads
+settings.json as plain data, checks every field against a fixed list, writes
+/etc/openparsec/settings.env and drives open-parsecd.service.
+"""
+import glob, json, math, os, pwd, re, shlex, stat, subprocess, sys, tempfile, time, urllib.error, urllib.request
+
+UNIT = "open-parsecd.service"
+TARGET = "/etc/openparsec/settings.env"
+SECOND_OUTPUT = "HDMI-A-1"
+LIMIT = 64 * 1024
+EDID_DIR = "/etc/openparsec"
+CONNECTORS = ("DP-1", "HDMI-A-1")
+MODE = re.compile(r"(\d{3,4})x(\d{3,4})@(\d{2,3})")
+
+# ---- custom modes (same code as setup/edid_modes.py) ----
+
+MAX_CLOCK_KHZ = 650_000   # a DTD stores at most 655.35 MHz
+MAX_MODES = 6             # detailed timings in one added CTA block
+
+
+def cvt_rb(width, height, refresh):
+    """VESA CVT reduced blanking (v1) for one mode, as the DTD fields."""
+    if not (640 <= width <= 4095 and 480 <= height <= 4095 and 24 <= refresh <= 240):
+        raise ValueError('mode out of range: 640-4095 x 480-4095, 24-240 Hz')
+    width -= width % 8
+    aspect = width / height
+    vsync = next((v for a, v in ((4 / 3, 4), (16 / 9, 5), (16 / 10, 6), (5 / 4, 7), (15 / 9, 7))
+                  if abs(aspect - a) < 0.01), 10)
+    h_front, h_sync, h_blank = 48, 32, 160
+    v_front, min_v_back, min_vbi_us = 3, 6, 460.0
+    h_period = (1_000_000 / refresh - min_vbi_us) / height
+    vbi = max(math.floor(min_vbi_us / h_period) + 1, v_front + vsync + min_v_back)
+    total_h, total_v = width + h_blank, height + vbi
+    clock_khz = round(refresh * total_h * total_v / 10_000) * 10
+    if clock_khz > MAX_CLOCK_KHZ:
+        raise ValueError(f'pixel clock {clock_khz / 1000:.0f} MHz is above {MAX_CLOCK_KHZ // 1000} MHz')
+    return dict(width=width, height=height, clock_khz=clock_khz, h_blank=h_blank, h_front=h_front,
+                h_sync=h_sync, v_blank=vbi, v_front=v_front, v_sync=vsync,
+                refresh=clock_khz * 1000 / (total_h * total_v))
+
+
+def dtd(t):
+    """An 18-byte detailed timing descriptor, H+ V- digital separate sync."""
+    ha, hb, va, vb = t['width'], t['h_blank'], t['height'], t['v_blank']
+    hf, hs, vf, vs = t['h_front'], t['h_sync'], t['v_front'], t['v_sync']
+    clock = t['clock_khz'] // 10
+    return bytes([clock & 0xff, clock >> 8,
+                  ha & 0xff, hb & 0xff, (ha >> 8) << 4 | hb >> 8,
+                  va & 0xff, vb & 0xff, (va >> 8) << 4 | vb >> 8,
+                  hf & 0xff, hs & 0xff, (vf & 0xf) << 4 | (vs & 0xf),
+                  (hf >> 8) << 6 | (hs >> 8) << 4 | (vf >> 4) << 2 | (vs >> 4),
+                  0, 0, 0, 0, 0, 0x1a])
+
+
+def checksum(block):
+    block = bytearray(block[:127])
+    return bytes(block + bytes([(-sum(block)) % 256]))
+
+
+def with_modes(base, modes):
+    """The base EDID plus one CTA-861 block holding the given (w, h, hz) modes."""
+    if len(base) % 128 or len(base) < 128 or base[:8] != bytes.fromhex('00ffffffffffff00'):
+        raise ValueError('base EDID is not valid')
+    if not modes:
+        return bytes(base)
+    if len(modes) > MAX_MODES:
+        raise ValueError(f'at most {MAX_MODES} custom modes per screen')
+    if base[126] >= 3:
+        raise ValueError('base EDID has no room for another extension block')
+    timings = b''.join(dtd(cvt_rb(*mode)) for mode in modes)
+    block = bytes([0x02, 0x03, 0x04, 0x00]) + timings
+    block += bytes(127 - len(block))
+    head = bytearray(base[:128]); head[126] += 1
+    return checksum(head) + bytes(base[128:]) + checksum(block)
+# ---- end custom modes ----
+
+
+def fail(message):
+    print("openparsec-apply: " + message, file=sys.stderr)
+    sys.exit(2)
+
+
+def caller():
+    try:
+        uid = int(os.environ["PKEXEC_UID"])
+    except (KeyError, ValueError):
+        fail("must run through pkexec")
+    if uid == 0:
+        fail("refused for root")
+    return uid
+
+
+def read_settings(uid):
+    path = os.path.join(pwd.getpwuid(uid).pw_dir, ".config/openparsec/settings.json")
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError as error:
+        fail(f"settings unreadable ({error.strerror})")
+    with os.fdopen(fd, "rb") as stream:
+        info = os.fstat(stream.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != uid or info.st_size > LIMIT:
+            fail("settings file refused")
+        try:
+            data = json.loads(stream.read(LIMIT))
+        except (ValueError, UnicodeError):
+            fail("invalid settings")
+    return data
+
+
+def checked(data, uid):
+    default = {"name": "Open Parsec", "codec": "h264", "encoder": "auto", "fps": 60, "fps2": 60,
+               "bitrate": 15, "bitrate2": 15, "output": "", "allow_guests": False,
+               "owner_uid": uid, "dual": True, "codec2": "h264"}
+    if not isinstance(data, dict) or set(data) - set(default):
+        fail("unknown fields")
+    config = default | data
+    for key in ("fps", "fps2"):
+        if type(config[key]) is not int or not (config[key] == 0 or 15 <= config[key] <= 240):
+            fail(f"{key} out of range")
+    for key in ("bitrate", "bitrate2"):
+        if type(config[key]) is not int or not 2 <= config[key] <= 100:
+            fail(f"{key} out of range")
+    if config["owner_uid"] != uid:
+        fail("owner differs from caller")
+    if config["codec"] not in ("h264", "hevc") or config["codec2"] not in ("h264", "hevc") or config["encoder"] not in ("nvenc", "vaapi", "auto"):
+        fail("invalid codec or encoder")
+    if type(config["allow_guests"]) is not bool or type(config["dual"]) is not bool:
+        fail("boolean expected")
+    if not isinstance(config["name"], str) or not re.fullmatch(r"[A-Za-z0-9À-ÿ _.-]{1,60}", config["name"]):
+        fail("invalid name")
+    if not isinstance(config["output"], str) or not re.fullmatch(r"(?:card\d+:[A-Za-z0-9-]+)?", config["output"]):
+        fail("invalid output")
+    return config
+
+
+def environment(config):
+    args = ["--name", config["name"], "--codec", config["codec"], "--fps", str(config["fps"]),
+            "--bitrate", str(config["bitrate"]), "--max-guests", "4", "--quality", "latency",
+            "--no-host-mute"]
+    if config["encoder"] != "auto":
+        args += ["--encoder", config["encoder"]]
+    if config["output"]:
+        args += ["--output", config["output"]]
+    if config["allow_guests"]:
+        args += ["--allow-guests"]
+    uid = config["owner_uid"]
+    return ("# Open Parsec — written by /usr/local/libexec/openparsec-apply\n"
+            "KESSEL_WS_SERVER=wss://kessel-ws.parsec.app\n"
+            f"OPEN_PARSEC_OWNER_UID={uid}\n"
+            f"OPEN_PARSEC_DEFAULT_OUTPUT={config['output']}\n"
+            "OPEN_PARSEC_VISIBLE_CURSOR=1\n"
+            f"LOWLAT_SECOND_OUTPUT={SECOND_OUTPUT if config['dual'] else ''}\n"
+            f"LOWLAT_SECOND_FPS={config['fps2']}\n"
+            f"LOWLAT_SECOND_BITRATE={config['bitrate2']}\n"
+            f"LOWLAT_SECOND_CODEC={config['codec2']}\n"
+            f"PULSE_SERVER=unix:/run/user/{uid}/pulse/native\n"
+            f"LOWLATD_ARGS={json.dumps(shlex.join(args), ensure_ascii=False)}\n")
+
+
+def write(text):
+    fd, tmp = tempfile.mkstemp(prefix=".settings-", dir=os.path.dirname(TARGET))
+    try:
+        with os.fdopen(fd, "w") as stream:
+            stream.write(text)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, TARGET)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+
+
+def connector_paths(name):
+    found = sorted(glob.glob(f"/sys/class/drm/card[0-9]*-{name}"))
+    if not found:
+        fail(f"{name}: connector not found")
+    sysfs = found[0]
+    card = os.path.basename(sysfs).split("-", 1)[0][4:]
+    debug = f"/sys/kernel/debug/dri/{card}/{name}"
+    if not os.path.exists(debug + "/edid_override"):
+        fail(f"{name}: EDID override unavailable")
+    return sysfs, debug
+
+
+def base_edid(name, sysfs):
+    """The EDID custom modes are added to: the boot override for DP-1, else
+    a copy of what the screen reported the first time this ran."""
+    if name == "DP-1" and os.path.isfile(f"{EDID_DIR}/dp1-2560x1080.bin"):
+        return open(f"{EDID_DIR}/dp1-2560x1080.bin", "rb").read(), True
+    path = f"{EDID_DIR}/edid-{name}.bin"
+    if not os.path.exists(path):
+        data = open(sysfs + "/edid", "rb").read()
+        if len(data) < 128:
+            fail(f"{name}: no EDID to start from")
+        with open(path, "wb") as stream:
+            stream.write(data)
+        os.chmod(path, 0o644)
+    return open(path, "rb").read(), False
+
+
+def hotplug(sysfs, debug):
+    with open(sysfs + "/status", "w") as stream:
+        stream.write("detect")
+    if os.path.exists(debug + "/trigger_hotplug"):
+        with open(debug + "/trigger_hotplug", "w") as stream:
+            stream.write("1")
+        return
+    card = os.path.basename(sysfs).split("-", 1)[0]
+    rule = "/run/udev/rules.d/99-openparsec-hotplug.rules"
+    os.makedirs(os.path.dirname(rule), exist_ok=True)
+    try:
+        with open(rule, "w") as stream:
+            stream.write(f'ACTION=="change", SUBSYSTEM=="drm", KERNEL=="{card}", ENV{{HOTPLUG}}="1"\n')
+        subprocess.run(["/usr/bin/udevadm", "control", "--reload"], check=False)
+        subprocess.run(["/usr/bin/udevadm", "trigger", "--action=change", "--settle", f"/sys/class/drm/{card}"], check=False)
+    finally:
+        os.unlink(rule)
+        subprocess.run(["/usr/bin/udevadm", "control", "--reload"], check=False)
+
+
+def custom_modes(name, specs):
+    if name not in CONNECTORS:
+        fail("screen not allowed: " + name)
+    modes = []
+    for spec in specs:
+        match = MODE.fullmatch(spec)
+        if not match:
+            fail("mode must look like 2560x1080@120")
+        modes.append(tuple(int(v) for v in match.groups()))
+    sysfs, debug = connector_paths(name)
+    base, overridden = base_edid(name, sysfs)
+    try:
+        edid = with_modes(base, modes)
+    except ValueError as error:
+        fail(str(error))
+    with open(debug + "/edid_override", "wb") as stream:
+        if modes or overridden:
+            stream.write(edid)
+        else:
+            stream.write(b"reset")
+    hotplug(sysfs, debug)
+    time.sleep(1)
+    print(open(sysfs + "/modes").read().strip())
+
+
+def list_friends():
+    token = ""
+    try:
+        with open("/etc/openparsec/session.env") as handle:
+            for line in handle:
+                if line.startswith("KESSEL_SESSION="):
+                    token = line[len("KESSEL_SESSION="):].strip()
+                    break
+    except OSError as error:
+        fail(f"session unreadable ({error.strerror})")
+    if not token:
+        fail("not signed in")
+    base = "https://kessel-api.parsec.app"
+    headers = {"Accept": "application/json", "Authorization": "Bearer " + token}
+    last_err = "no response"
+    for path in ("/me/friends", "/v2/friends", "/v1/friends", "/friends", "/v2/relationships", "/relationships"):
+        req = urllib.request.Request(base + path, headers=headers, method="GET")
+        try:
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                raw = json.loads(resp.read())
+                items = raw.get("data", raw) if isinstance(raw, dict) else raw
+                if not isinstance(items, list):
+                    continue
+                friends = []
+                for item in items:
+                    if not isinstance(item, dict):
+                        continue
+                    fid = str(item.get("id") or item.get("user_id") or "").strip()
+                    name = str(item.get("name") or item.get("username") or fid or "Unknown").strip()
+                    online = bool(item.get("online", False))
+                    if fid:
+                        friends.append({"id": fid, "name": name, "online": online})
+                print(json.dumps(friends, ensure_ascii=False))
+                return
+        except urllib.error.HTTPError as error:
+            last_err = f"HTTP {error.code}"
+        except (urllib.error.URLError, ValueError, OSError) as error:
+            last_err = str(error)
+    fail(f"friends fetch failed ({last_err})")
+
+
+def sync_permissions(uid):
+    src = os.path.join(pwd.getpwuid(uid).pw_dir, ".config/openparsec/friends-permissions.json")
+    dst = "/etc/openparsec/friends-permissions.json"
+    if not os.path.isfile(src):
+        return
+    try:
+        data = json.loads(open(src, "rb").read(LIMIT))
+    except (OSError, ValueError):
+        return
+    fd, tmp = tempfile.mkstemp(prefix=".perms-", dir=os.path.dirname(dst))
+    try:
+        with os.fdopen(fd, "w") as stream:
+            json.dump(data, stream, indent=2, ensure_ascii=False)
+            stream.write("\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, dst)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+
+
+def systemctl(verb):
+    sys.exit(subprocess.run(["/usr/bin/systemctl", verb, UNIT]).returncode)
+
+
+def main():
+    verbs = ("apply", "restart", "start", "stop", "friends")
+    if len(sys.argv) >= 3 and sys.argv[1] == "modes":
+        caller()
+        custom_modes(sys.argv[2], sys.argv[3:])
+        return
+    if len(sys.argv) != 2 or sys.argv[1] not in verbs:
+        fail("usage: openparsec-apply " + "|".join(verbs) + " | modes SCREEN [WxH@HZ ...]")
+    uid = caller()
+    if sys.argv[1] == "friends":
+        list_friends()
+        return
+    if sys.argv[1] == "apply":
+        write(environment(checked(read_settings(uid), uid)))
+        sync_permissions(uid)
+        systemctl("restart")
+    systemctl(sys.argv[1])
+
+
+if __name__ == "__main__":
+    main()

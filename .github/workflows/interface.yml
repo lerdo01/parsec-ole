@@ -1,0 +1,20 @@
+name: Interface and installer checks
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check shell scripts
+        run: sh -n install.sh scripts/install-openparsec.sh scripts/package-release.sh
+      - name: Check Python sources
+        run: python3 -m compileall -q apps/control scripts/setup-desktop.py
+      - name: Run Python tests
+        run: python3 -m unittest discover -s tests/openparsec
+      - name: Validate launcher
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y desktop-file-utils
+          desktop-file-validate packaging/openparsec/org.openparsec.Desktop.desktop

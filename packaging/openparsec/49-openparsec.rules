@@ -1,0 +1,11 @@
+// Open Parsec: @OWNER@ may apply its settings and start, stop or restart
+// open-parsecd.service from the local active session, without a password.
+polkit.addRule(function (action, subject) {
+    if (subject.user != "@OWNER@" || !subject.local || !subject.active) return;
+    if (action.id == "org.openparsec.apply") return polkit.Result.YES;
+    if (action.id == "org.freedesktop.systemd1.manage-units" &&
+        action.lookup("unit") == "open-parsecd.service") {
+        var verb = action.lookup("verb");
+        if (verb == "start" || verb == "stop" || verb == "restart") return polkit.Result.YES;
+    }
+});
