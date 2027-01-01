@@ -5,7 +5,7 @@ from pathlib import Path
 import gi
 gi.require_version('Gtk', '3.0')
 from gi.repository import Gtk, Gdk, GLib, Gio, GdkPixbuf, Pango
-import control, displays, i18n
+import anti_echo, control, displays, i18n
 from i18n import _
 from host_channel import Channel
 
@@ -160,6 +160,8 @@ class App(Gtk.Application):
         body.pack_start(sessions_panel, False, False, 0)
         self.pending_id = None
         GLib.timeout_add(500, self.poll_pending)
+        GLib.timeout_add_seconds(1, self.follow_echo)
+        self.connect('shutdown', lambda *_a: self.stop_echo())
 
         self.message = Gtk.Label(xalign=0, margin=6, wrap=True); self.message.get_style_context().add_class('dim')
         outer.pack_start(self.message, False, False, 0)
@@ -676,6 +678,16 @@ class App(Gtk.Application):
     def save_friends_perms(self, data):
         control.atomic(self.friends_file(), json.dumps(data, indent=2, ensure_ascii=False) + '\n')
 
+    def publish_friends(self, then=None):
+        """Hand the rules to the daemon (it cannot read /home), then apply them to who is here."""
+        def done(code, output):
+            if code == 0:
+                self.request({'reload_perms': True}); self.tell(_('Permissions saved.'))
+            else:
+                self.tell(_('Permissions not applied: {}').format(last_line(output)))
+            if then: then()
+        background(['pkexec', HELPER, 'friends-sync'], done, 30)
+
     def friends_page(self):
         box = self.page(_('Friends'), 'friends')
         header_row = Gtk.Box(spacing=12)
@@ -706,6 +718,8 @@ class App(Gtk.Application):
             gid = str(uid) if uid else name.lower()
             if not gid or not name:
                 continue
+            if uid and known.pop(name.lower(), None) is not None:
+                changed = True  # entry from before accounts were identified by number
             if gid not in known:
                 known[gid] = {'id': gid, 'name': name, 'perms': dict(default_perms)}
                 changed = True
@@ -742,8 +756,7 @@ class App(Gtk.Application):
                 d[perm_key] = s.get_active()
                 cur['default'] = d
                 self.save_friends_perms(cur)
-                self.request({'perms': {'keyboard': bool(d.get('keyboard', False)), 'mouse': bool(d.get('mouse', False)), 'gamepad': bool(d.get('gamepad', True))}})
-                self.tell(_('Permissions saved.'))
+                self.publish_friends()
             sw.connect('notify::active', on_toggle)
             self.row(grid, row_idx, _(label), sw)
 
@@ -775,6 +788,7 @@ class App(Gtk.Application):
                     km.pop(friend_id, None)
                     cur['known'] = km
                     self.save_friends_perms(cur)
+                    self.publish_friends()
                     self.fill_friends()
                     self.tell(_('Client removed.'))
                 rm = Gtk.Button(label=_('Remove')); rm.get_style_context().add_class('danger')
@@ -794,10 +808,18 @@ class App(Gtk.Application):
                             km[friend_id]['perms'] = p
                             cur['known'] = km
                             self.save_friends_perms(cur)
-                            self.request({'perms': {'keyboard': bool(p.get('keyboard', False)), 'mouse': bool(p.get('mouse', False)), 'gamepad': bool(p.get('gamepad', True))}})
-                            self.tell(_('Permissions saved.'))
+                            self.publish_friends()
                     sw.connect('notify::active', on_friend_toggle)
                     self.row(fgrid, row_idx, _(label), sw)
+                auto = Gtk.Switch(active=entry.get('auto') is True, halign=Gtk.Align.START)
+                auto.set_sensitive(fid.isdigit())
+                def on_auto(s, _p, friend_id=fid):
+                    cur = self.load_friends_perms()
+                    cur['known'][friend_id]['auto'] = s.get_active()
+                    self.save_friends_perms(cur)
+                    self.publish_friends()
+                auto.connect('notify::active', on_auto)
+                self.row(fgrid, 3, _('Join automatically'), auto)
         self.friends_box.show_all()
 
     # ---------- sessions ----------
@@ -821,7 +843,8 @@ class App(Gtk.Application):
             title = Gtk.Label(label=_('Connection request'), xalign=0)
             title.get_style_context().add_class('heading')
             card.pack_start(title, False, False, 0)
-            sender = str(data.get('from') or _('Guest'))
+            sender = str(data.get('name') or data.get('from') or _('Guest'))
+            user_id = data.get('user_id')
             id_lbl = Gtk.Label(label=sender, xalign=0, selectable=True)
             id_lbl.set_line_wrap(True)
             id_lbl.set_line_wrap_mode(Pango.WrapMode.CHAR)
@@ -831,11 +854,22 @@ class App(Gtk.Application):
             self.button(btns, _('Accept'), lambda a=aid: self.decide_guest(a, True), 'primary')
             self.button(btns, _('Decline'), lambda a=aid: self.decide_guest(a, False), 'danger-btn')
             card.pack_start(btns, False, False, 0)
+            if user_id:
+                self.button(card, _('Always accept'), lambda a=aid, u=str(user_id), n=sender: self.always_accept(a, u, n))
             self.pending_box.pack_start(card, False, False, 0)
             self.window.show_all()
             self.window.present()
         self.pending_box.show_all()
         return True
+
+    def always_accept(self, attempt_id, user_id, name):
+        cur = self.load_friends_perms()
+        entry = cur.setdefault('known', {}).setdefault(user_id, {
+            'id': user_id, 'name': name,
+            'perms': dict(cur.get('default', {'keyboard': False, 'mouse': False, 'gamepad': True}))})
+        entry['auto'] = True
+        self.save_friends_perms(cur)
+        self.publish_friends(lambda: (self.decide_guest(attempt_id, True), self.fill_friends()))
 
     def decide_guest(self, attempt_id, approve):
         try:
@@ -949,11 +983,7 @@ class App(Gtk.Application):
         line = Gtk.Box(spacing=12); line.pack_start(Gtk.Label(label=_('Sync with my client')), False, False, 0); line.pack_start(switch, False, False, 0)
         clip.pack_start(line, False, False, 0)
 
-        echo = self.card(self.settings_box, _('Anti-echo mode (Discord)'), _('Creates a virtual sink so Discord stays only in your headphones while games go to Parsec.'))
-        echo_sw = Gtk.Switch(active=self.echo_sink_active(), halign=Gtk.Align.START)
-        echo_sw.connect('notify::active', lambda s, _p: self.toggle_echo_sink(s.get_active()))
-        echo_line = Gtk.Box(spacing=12); echo_line.pack_start(Gtk.Label(label=_('Enable virtual audio sink')), False, False, 0); echo_line.pack_start(echo_sw, False, False, 0)
-        echo.pack_start(echo_line, False, False, 0)
+        self.echo_card()
 
         account = self.card(self.settings_box, _('Parsec account'), _('Sign in to make this PC reachable in Parsec.'))
         line = Gtk.Box(spacing=10); account.pack_start(line, False, False, 0)
@@ -980,20 +1010,72 @@ class App(Gtk.Application):
         code, _out = run(['systemctl', '--user', 'enable' if active else 'disable', '--now', 'openparsec-clipboard.service'], 10)
         self.tell(_('Clipboard updated.') if code == 0 else _('Could not change the clipboard.'))
 
-    def echo_sink_active(self):
-        code, out = run(['pactl', 'list', 'short', 'sinks'], 4)
-        return code == 0 and 'parsec_audio' in out
+    def echo_state(self):
+        try:
+            data = json.loads((self.directory / 'anti-echo.json').read_text())
+            return data if isinstance(data, dict) else {}
+        except (OSError, ValueError):
+            return {}
 
-    def toggle_echo_sink(self, active):
+    def save_echo(self, state):
+        control.atomic(self.directory / 'anti-echo.json', json.dumps(state, indent=2) + '\n')
+
+    def follow_echo(self):
+        # shortcut: polls once a second, so a new stream of an excluded app can be sent for up to 1 s;
+        # follow `pactl subscribe` if that matters.
+        state = self.echo_state()
+        if state.get('enabled'):
+            real = state.get('real')
+            try:
+                anti_echo.tick(state)
+                if state.get('real') != real: self.save_echo(state)
+            except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
+                self.tell(_('Could not update audio sink: {}').format(error))
+        return True
+
+    def stop_echo(self):
+        state = self.echo_state()
+        if state.get('enabled'):
+            try: anti_echo.disable(state)
+            except (OSError, RuntimeError, ValueError, subprocess.SubprocessError): pass
+
+    def set_echo(self, enabled):
         if self.loading: return
-        script = '/opt/open-parsec/scripts/parsec-audio-sink.sh'
-        if not Path(script).exists():
-            script = str(Path(__file__).resolve().parents[2] / 'scripts' / 'parsec-audio-sink.sh')
-        argv = ['sh', script] if active else ['sh', script, '--off']
-        code, out = run(argv, 10)
-        self.tell(_('Virtual audio sink enabled.') if active and code == 0 else
-                  _('Virtual audio sink disabled.') if not active and code == 0 else
-                  _('Could not update audio sink: {}').format(last_line(out)))
+        state = self.echo_state(); state['enabled'] = enabled
+        try:
+            if enabled: anti_echo.tick(state)
+            else: anti_echo.disable(state)
+        except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
+            self.tell(_('Could not update audio sink: {}').format(error)); return
+        self.save_echo(state)
+        self.tell(_('Virtual audio sink enabled.') if enabled else _('Virtual audio sink disabled.'))
+
+    def set_excluded(self, app, excluded):
+        if self.loading or not app: return
+        state = self.echo_state(); apps = set(state.get('excluded', []))
+        apps.add(app) if excluded else apps.discard(app)
+        state['excluded'] = sorted(apps); self.save_echo(state); self.follow_echo()
+
+    def echo_card(self):
+        state = self.echo_state(); excluded = state.get('excluded', [])
+        card = self.card(self.settings_box, _('Anti-echo mode'), _('Apps switched on below stay in your headphones and are not sent to Parsec. An app appears here while it plays sound.'))
+        grid = Gtk.Grid(column_spacing=16, row_spacing=8); card.pack_start(grid, False, False, 0)
+        enable = Gtk.Switch(active=bool(state.get('enabled')), halign=Gtk.Align.START)
+        enable.connect('notify::active', lambda s, _p: self.set_echo(s.get_active()))
+        self.row(grid, 0, _('Enable virtual audio sink'), enable)
+        try: running = anti_echo.playing()
+        except (OSError, RuntimeError, ValueError, subprocess.SubprocessError): running = []
+        for line, app in enumerate(sorted(set(running) | set(excluded)), 1):
+            switch = Gtk.Switch(active=app in excluded, halign=Gtk.Align.START)
+            switch.connect('notify::active', lambda s, _p, a=app: self.set_excluded(a, s.get_active()))
+            self.row(grid, line, app, switch)
+        line = Gtk.Box(spacing=10); card.pack_start(line, False, False, 0)
+        entry = Gtk.Entry(placeholder_text=_('Program name'))
+        line.pack_start(entry, False, False, 0)
+        def add():
+            self.set_excluded(entry.get_text().strip(), True); self.fill_settings()
+        self.button(line, _('Add'), add)
+        self.button(line, _('Refresh'), self.fill_settings)
 
     def open_parsec(self):
         if Path('/usr/bin/parsecd').exists(): subprocess.Popen(['/usr/bin/parsecd'])

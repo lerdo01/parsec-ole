@@ -24,8 +24,8 @@ for binary in open-parsecd open-parsec-probe; do
     mv "/opt/open-parsec/bin/$binary.new" "/opt/open-parsec/bin/$binary"
 done
 install -m 755 open-parsec /opt/open-parsec/
-install -m 755 scripts/parsec-audio-sink.sh /opt/open-parsec/scripts/
-install -m 644 apps/control/displays.py apps/control/i18n.py apps/control/clipboard_gnome.py apps/control/gnome_mode.py apps/control/desktop_icons.py apps/control/desktop_app.py apps/control/host_channel.py apps/control/control.py apps/control/index.html apps/control/app.js apps/control/style.css apps/control/theme.css /opt/open-parsec/apps/control/
+rm -f /opt/open-parsec/scripts/parsec-audio-sink.sh
+install -m 644 apps/control/displays.py apps/control/i18n.py apps/control/clipboard_gnome.py apps/control/gnome_mode.py apps/control/desktop_icons.py apps/control/desktop_app.py apps/control/host_channel.py apps/control/control.py apps/control/anti_echo.py apps/control/index.html apps/control/app.js apps/control/style.css apps/control/theme.css /opt/open-parsec/apps/control/
 install -d /opt/open-parsec/apps/control/assets
 install -m 644 apps/control/assets/* /opt/open-parsec/apps/control/assets/
 install -d /usr/share/icons/hicolor/256x256/apps

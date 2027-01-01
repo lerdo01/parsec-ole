@@ -291,12 +291,21 @@ def list_friends():
 def sync_permissions(uid):
     src = os.path.join(pwd.getpwuid(uid).pw_dir, ".config/openparsec/friends-permissions.json")
     dst = "/etc/openparsec/friends-permissions.json"
-    if not os.path.isfile(src):
-        return
+    # No symlinks, owner's regular file only: this is read as root and published world-readable.
     try:
-        data = json.loads(open(src, "rb").read(LIMIT))
-    except (OSError, ValueError):
+        handle = os.open(src, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
         return
+    except OSError as error:
+        fail(f"permissions unreadable ({error.strerror})")
+    with os.fdopen(handle, "rb") as stream:
+        info = os.fstat(stream.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != uid or info.st_size > LIMIT:
+            fail("permissions file refused")
+        try:
+            data = json.loads(stream.read(LIMIT))
+        except (ValueError, UnicodeError):
+            fail("invalid permissions")
     fd, tmp = tempfile.mkstemp(prefix=".perms-", dir=os.path.dirname(dst))
     try:
         with os.fdopen(fd, "w") as stream:
@@ -316,7 +325,7 @@ def systemctl(verb):
 
 
 def main():
-    verbs = ("apply", "restart", "start", "stop", "friends")
+    verbs = ("apply", "restart", "start", "stop", "friends", "friends-sync")
     if len(sys.argv) >= 3 and sys.argv[1] == "modes":
         caller()
         custom_modes(sys.argv[2], sys.argv[3:])
@@ -326,6 +335,9 @@ def main():
     uid = caller()
     if sys.argv[1] == "friends":
         list_friends()
+        return
+    if sys.argv[1] == "friends-sync":
+        sync_permissions(uid)
         return
     if sys.argv[1] == "apply":
         write(environment(checked(read_settings(uid), uid)))

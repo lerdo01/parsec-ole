@@ -769,6 +769,8 @@ struct Introduced {
     from: String,
     /// The account's name, or empty for a peer the service did not name.
     name: String,
+    /// The account's number, or zero for a peer the service did not number.
+    user_id: u64,
 }
 
 /// Where the clipboard thread writes, when there is a service to write to.
@@ -1351,6 +1353,7 @@ async fn session_loop(
                             Introduced {
                                 from: offer.from.clone(),
                                 name: offer.user.name.clone(),
+                                user_id: offer.user.id,
                             },
                         );
 
@@ -1378,7 +1381,14 @@ async fn session_loop(
                                 gamepad: offer.permissions.gamepad,
                             };
                             let mut approved = true;
-                            if !offer.is_owner {
+                            let auto = app::friend_rule(&app::friends_file(), offer.user.id, perms).1;
+                            if auto && !offer.is_owner {
+                                lowlat_common::log_info!(
+                                    "lowlatd: guest {} admitted automatically",
+                                    offer.from
+                                );
+                            }
+                            if !offer.is_owner && !auto {
                                 let pending_path = "/run/lowlatd/pending.json";
                                 let decision_path = "/run/lowlatd/decision.json";
                                 let _ = std::fs::remove_file(decision_path);
@@ -1406,6 +1416,8 @@ async fn session_loop(
                                     serde_json::json!({
                                         "attempt_id": offer.attempt_id,
                                         "from": offer.from,
+                                        "name": offer.user.name,
+                                        "user_id": offer.user.id,
                                     })
                                     .to_string(),
                                 );
@@ -1456,22 +1468,9 @@ async fn session_loop(
                             if !approved {
                                 Some("Parsec OLE: connection declined or timed out".to_string())
                             } else {
+                                // Read after the decision: "always accept" writes it first.
                                 if !offer.is_owner {
-                                    if let Ok(text) = std::fs::read_to_string("/etc/openparsec/friends-permissions.json") {
-                                        if let Ok(json) = serde_json::from_str::<serde_json::Value>(&text) {
-                                            if let Some(d) = json.get("default") {
-                                                if let Some(v) = d.get("keyboard").and_then(|x| x.as_bool()) {
-                                                    perms.keyboard = v;
-                                                }
-                                                if let Some(v) = d.get("mouse").and_then(|x| x.as_bool()) {
-                                                    perms.pointer = v;
-                                                }
-                                                if let Some(v) = d.get("gamepad").and_then(|x| x.as_bool()) {
-                                                    perms.gamepad = v;
-                                                }
-                                            }
-                                        }
-                                    }
+                                    perms = app::friend_rule(&app::friends_file(), offer.user.id, perms).0;
                                 }
                                 seam.new_attempt(&offer.attempt_id, Peer {
                                     ufrag: offer.data.creds.ice_ufrag,
@@ -1656,7 +1655,7 @@ async fn session_loop(
                     app::clipboard_to_guests(seam, settings, text.as_bytes());
                 }
             } else {
-                app::on_action(seam, settings, who, &asked);
+                app::on_action(seam, settings, peers, who, &asked);
             }
         }
         // **Said on every pass while somebody is looking, and sent on

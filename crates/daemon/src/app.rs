@@ -375,6 +375,35 @@ pub(crate) fn on_message(
 /// reason rather than as one.
 const KICKED: i32 = 5;
 
+/// The owner's rules as last published by `openparsec-apply`, empty if none.
+pub(crate) fn friends_file() -> String {
+    std::fs::read_to_string("/etc/openparsec/friends-permissions.json").unwrap_or_default()
+}
+
+/// What one account may drive, and whether it is admitted without asking.
+///
+/// The account's own entry wins over `default`, which wins over `perms`.
+/// Account zero is an unnamed peer and is never admitted automatically.
+pub(crate) fn friend_rule(
+    file: &str,
+    user: u64,
+    mut perms: lowlat::inject::Permissions,
+) -> (lowlat::inject::Permissions, bool) {
+    let json: serde_json::Value = serde_json::from_str(file).unwrap_or_default();
+    let entry = (user != 0).then(|| &json["known"][user.to_string()]);
+    for rule in [Some(&json["default"]), entry.map(|e| &e["perms"])]
+        .into_iter()
+        .flatten()
+    {
+        let flag = |key: &str, was: bool| rule[key].as_bool().unwrap_or(was);
+        perms.keyboard = flag("keyboard", perms.keyboard);
+        perms.pointer = flag("mouse", perms.pointer);
+        perms.gamepad = flag("gamepad", perms.gamepad);
+    }
+    let auto = entry.is_some_and(|e| e["auto"].as_bool() == Some(true));
+    (perms, auto)
+}
+
 /// Act on what a tray asked for, saying who asked.
 ///
 /// **The credentials are on the line, and nothing else gates on them yet.**
@@ -384,6 +413,7 @@ const KICKED: i32 = 5;
 pub(crate) fn on_action(
     seam: &mut Admission,
     settings: &Settings,
+    peers: &std::collections::HashMap<String, crate::Introduced>,
     who: crate::channel::Peer,
     body: &[u8],
 ) {
@@ -396,39 +426,35 @@ pub(crate) fn on_action(
         }
     }
     if let Ok(json) = serde_json::from_slice::<serde_json::Value>(body) {
-        if let Some(p) = json.get("perms") {
-            let keyboard = p.get("keyboard").and_then(|v| v.as_bool()).unwrap_or(false);
-            let mouse = p.get("mouse").and_then(|v| v.as_bool()).unwrap_or(false);
-            let gamepad = p.get("gamepad").and_then(|v| v.as_bool()).unwrap_or(true);
-            let perms = lowlat::inject::Permissions {
-                keyboard,
-                pointer: mouse,
-                gamepad,
-            };
-            let _ = std::fs::write(
-                "/etc/openparsec/friends-permissions.json",
-                serde_json::json!({
-                    "default": { "keyboard": keyboard, "mouse": mouse, "gamepad": gamepad }
-                })
-                .to_string(),
-            );
+        // Carries no values: the rules come from the root-written file alone.
+        if json.get("reload_perms").is_some() {
+            let file = friends_file();
             for guest in seam.guests() {
                 if !guest.owner {
+                    let user = peers.get(&guest.attempt).map_or(0, |peer| peer.user_id);
+                    let perms = friend_rule(&file, user, guest.permissions).0;
                     seam.set_permissions(guest.number, perms);
                 }
             }
-            lowlat_common::log_info!(
-                "lowlatd: live perms updated by {by}: keyboard={keyboard} mouse={mouse} gamepad={gamepad}"
-            );
+            lowlat_common::log_info!("lowlatd: permissions reloaded, asked by {by}");
         }
-        if let Some(id) = json.get("approve").and_then(|v| v.as_str()) {
+        // The socket is open to every local user; admitting somebody is the owner's call.
+        let owner = std::env::var("OPEN_PARSEC_OWNER_UID")
+            .ok()
+            .and_then(|v| v.parse::<u32>().ok())
+            == Some(who.uid);
+        if let Some(id) = json
+            .get("approve")
+            .and_then(|v| v.as_str())
+            .filter(|_| owner)
+        {
             let _ = std::fs::write(
                 "/run/lowlatd/decision.json",
                 serde_json::json!({ "attempt_id": id, "approved": true }).to_string(),
             );
             lowlat_common::log_info!("lowlatd: guest {id} approved by {by}");
         }
-        if let Some(id) = json.get("deny").and_then(|v| v.as_str()) {
+        if let Some(id) = json.get("deny").and_then(|v| v.as_str()).filter(|_| owner) {
             let _ = std::fs::write(
                 "/run/lowlatd/decision.json",
                 serde_json::json!({ "attempt_id": id, "approved": false }).to_string(),
@@ -507,6 +533,7 @@ pub(crate) fn state(
                 "id": guest.number,
                 "owner": guest.owner,
                 "name": peers.get(&guest.attempt).map_or("", |peer| peer.name.as_str()),
+                "userID": peers.get(&guest.attempt).map_or(0, |peer| peer.user_id),
                 "connected": established.contains(&guest.attempt),
             })
         })
@@ -1038,6 +1065,19 @@ fn apply(seam: &mut Admission, body: &[u8], video: &Video, listed: &[Selectable]
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_friend_rule_admits_only_the_named_account() {
+        let file =
+            r#"{"default":{"keyboard":false},"known":{"7":{"auto":true,"perms":{"mouse":false}}}}"#;
+        let all = lowlat::inject::Permissions::default();
+        let (perms, auto) = super::friend_rule(file, 7, all);
+        assert!(auto && !perms.keyboard && !perms.pointer && perms.gamepad);
+        let (perms, auto) = super::friend_rule(file, 8, all);
+        assert!(!auto && !perms.keyboard && perms.pointer);
+        assert!(!super::friend_rule(r#"{"known":{"0":{"auto":true}}}"#, 0, all).1);
+        assert!(!super::friend_rule("not json", 7, all).1);
+    }
+
     use super::*;
 
     fn one_guest() -> lowlat::admission::GuestInfo {

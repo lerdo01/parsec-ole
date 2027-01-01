@@ -15,7 +15,8 @@ Fork experimental do [Open-Parsec-for-Linux](https://github.com/cottarts/Open-Pa
 - **Botão “Copiar convite”**, badge **Online/Offline**, métricas em cards individuais e rótulo genérico **Uso do encoder**.
 - **Aprovação local de conexão** (**Aceitar / Recusar**) com `pending.json` (`0400`) e `decision.json` (`0600`) restritos ao dono (`CAP_CHOWN`).
 - **Aba Amigos com permissões em tempo real** (**Teclado**, **Mouse**, **Gamepad**) aplicadas instantaneamente via canal local e histórico automático sem duplicação.
-- **Modo Anti-Eco (Discord)** com sink virtual dedicado (`OPEN_PARSEC_AUDIO_SOURCE` + `scripts/parsec-audio-sink.sh`) e switch na aba Configurações.
+- **Modo anti-eco para qualquer app**: em Configurações, ligue os apps que não devem ir para o Parsec (`apps/control/anti_echo.py`).
+- **Entrada automática por amigo**: na aba Amigos ligue “Entrar automaticamente”, ou use “Sempre aceitar” no pedido de conexão.
 - **Até 4 convidados simultâneos** (`--max-guests 4`) e `host_peer_id` salvo separado do token de sessão.
 - **Suporte a KDE Plasma (`kscreen-doctor -j`)** e seletor de **Monitor principal** na aba Configurações.
 - **Compatibilidade com NVIDIA** mantida via backends nativos `nvenc` / `cuda`.

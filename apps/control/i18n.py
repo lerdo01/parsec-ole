@@ -280,6 +280,11 @@ PORTUGUESE = {
         'Nenhum convidado conectou ainda. Quem conectar neste host será salvo aqui automaticamente.',
     'Client removed.': 'Cliente removido.',
     'Connection request': 'Pedido de conexão',
+    'Always accept': 'Sempre aceitar', 'Join automatically': 'Entrar automaticamente',
+    'Permissions not applied: {}': 'Permissões não aplicadas: {}',
+    'Anti-echo mode': 'Modo anti-eco', 'Program name': 'Nome do programa', 'Add': 'Adicionar',
+    'Apps switched on below stay in your headphones and are not sent to Parsec. An app appears here while it plays sound.':
+        'Os apps ligados abaixo ficam só no seu fone e não vão para o Parsec. Um app aparece aqui enquanto toca som.',
     'Accept': 'Aceitar', 'Decline': 'Recusar',
     'Connection accepted.': 'Conexão aceita.',
     'Connection declined.': 'Conexão recusada.',

@@ -1,0 +1,680 @@
+diff --git a/README.md b/README.md
+index de47c30..96becce 100644
+--- a/README.md
++++ b/README.md
+@@ -15,7 +15,8 @@ Fork experimental do [Open-Parsec-for-Linux](https://github.com/cottarts/Open-Pa
+ - **Botão “Copiar convite”**, badge **Online/Offline**, métricas em cards individuais e rótulo genérico **Uso do encoder**.
+ - **Aprovação local de conexão** (**Aceitar / Recusar**) com `pending.json` (`0400`) e `decision.json` (`0600`) restritos ao dono (`CAP_CHOWN`).
+ - **Aba Amigos com permissões em tempo real** (**Teclado**, **Mouse**, **Gamepad**) aplicadas instantaneamente via canal local e histórico automático sem duplicação.
+-- **Modo Anti-Eco (Discord)** com sink virtual dedicado (`OPEN_PARSEC_AUDIO_SOURCE` + `scripts/parsec-audio-sink.sh`) e switch na aba Configurações.
++- **Modo anti-eco para qualquer app**: em Configurações, ligue os apps que não devem ir para o Parsec (`apps/control/anti_echo.py`).
++- **Entrada automática por amigo**: na aba Amigos ligue “Entrar automaticamente”, ou use “Sempre aceitar” no pedido de conexão.
+ - **Até 4 convidados simultâneos** (`--max-guests 4`) e `host_peer_id` salvo separado do token de sessão.
+ - **Suporte a KDE Plasma (`kscreen-doctor -j`)** e seletor de **Monitor principal** na aba Configurações.
+ - **Compatibilidade com NVIDIA** mantida via backends nativos `nvenc` / `cuda`.
+diff --git a/apps/control/anti_echo.py b/apps/control/anti_echo.py
+new file mode 100644
+index 0000000..d011013
+--- /dev/null
++++ b/apps/control/anti_echo.py
+@@ -0,0 +1,119 @@
++"""Anti-echo: keep chosen apps out of what Parsec captures (PipeWire/PulseAudio).
++
++A virtual sink becomes the default, so the host captures only what plays into it,
++and a loopback plays it on the real device. Excluded apps are moved straight to
++the real device: heard here, never sent.
++"""
++import json, os, subprocess
++
++SINK = 'parsec_share'
++
++
++def pactl(*args):
++    # C.UTF-8: a comma decimal locale (pt_BR) can break pactl's JSON.
++    done = subprocess.run(['pactl', *args], capture_output=True, text=True, timeout=4,
++                          env=os.environ | {'LC_ALL': 'C.UTF-8'})
++    if done.returncode:
++        raise RuntimeError(done.stderr.strip() or 'pactl failed')
++    return done.stdout
++
++
++def listing(kind):
++    return json.loads(pactl('-f', 'json', 'list', kind))
++
++
++def app_key(stream):
++    props = stream.get('properties', {})
++    # The binary first: Discord and browsers report generic application names.
++    return props.get('application.process.binary') or props.get('application.name') or ''
++
++
++def playing():
++    """Keys of the apps that have an audio stream right now."""
++    return sorted({app_key(s) for s in listing('sink-inputs')} - {''})
++
++
++def plan(streams, names, excluded, real):
++    """Moves to make, as (stream index, sink). `names` maps sink index to name."""
++    moves = []
++    for stream in streams:
++        key, on = app_key(stream), names.get(stream.get('sink'))
++        if not key:  # loopbacks and other server streams have no application
++            continue
++        if key in excluded:
++            if on != real:
++                moves.append((stream['index'], real))
++        elif on == real:  # a stream sent to a third device is left alone
++            moves.append((stream['index'], SINK))
++    return moves
++
++
++def modules():
++    """Ids and arguments of the modules this file loaded."""
++    found = []
++    for line in pactl('list', 'short', 'modules').splitlines():
++        parts = line.split('\t')
++        args = parts[2].split() if len(parts) > 2 else []
++        if f'sink_name={SINK}' in args or f'source={SINK}.monitor' in args:
++            found.append((parts[0], args))
++    return found
++
++
++def tick(state):
++    """Make the routing match `state` ({'excluded': [...], 'real': name}). Safe to repeat."""
++    names = {s['index']: s['name'] for s in listing('sinks')}
++    others = [n for n in names.values() if n != SINK]
++    default = pactl('get-default-sink').strip()
++    # A default that is not ours is the device the user wants to hear (first run, or changed since).
++    real = default if default != SINK else state.get('real')
++    if real not in others:
++        if not others:
++            raise RuntimeError('no audio output found')
++        real = others[0]
++    state['real'] = real
++    if SINK not in names.values():
++        pactl('load-module', 'module-null-sink', f'sink_name={SINK}', f'sink_properties=device.description={SINK}')
++    loops = [(i, a) for i, a in modules() if f'source={SINK}.monitor' in a]
++    if len(loops) != 1 or f'sink={real}' not in loops[0][1]:
++        for ident, _args in loops:
++            pactl('unload-module', ident)
++        pactl('load-module', 'module-loopback', f'source={SINK}.monitor', f'sink={real}', 'latency_msec=20')
++    if default != SINK:
++        pactl('set-default-sink', SINK)
++    names = {s['index']: s['name'] for s in listing('sinks')}
++    moves = plan(listing('sink-inputs'), names, set(state.get('excluded', [])), real)
++    for index, target in moves:
++        try:
++            pactl('move-sink-input', str(index), target)
++        except RuntimeError:
++            pass  # the stream ended between the listing and the move
++
++
++def disable(state):
++    """Give the desktop its output back and remove only what tick() created."""
++    names = {s['index']: s['name'] for s in listing('sinks')}
++    if SINK not in names.values():
++        return
++    others = [n for n in names.values() if n != SINK]
++    real = state.get('real') if state.get('real') in others else next(iter(others), None)
++    if real:
++        if pactl('get-default-sink').strip() == SINK:
++            pactl('set-default-sink', real)
++        for stream in listing('sink-inputs'):
++            if app_key(stream) and names.get(stream.get('sink')) == SINK:
++                try:
++                    pactl('move-sink-input', str(stream['index']), real)
++                except RuntimeError:
++                    pass
++    # Loopback first: it reads from the sink.
++    for ident, _args in sorted(modules(), key=lambda m: f'sink_name={SINK}' in m[1]):
++        pactl('unload-module', ident)
++
++
++if __name__ == '__main__':  # self-check of the routing decision
++    names = {1: 'card', 2: SINK, 3: 'tv'}
++    stream = lambda i, sink, binary: {'index': i, 'sink': sink, 'properties': {'application.process.binary': binary}}
++    streams = [stream(10, 2, 'Discord'), stream(11, 1, 'game'), stream(12, 3, 'mpv'),
++               {'index': 13, 'sink': 1, 'properties': {}}, stream(14, 1, 'Discord')]
++    assert plan(streams, names, {'Discord'}, 'card') == [(10, 'card'), (11, SINK)]
++    print('ok')
+diff --git a/apps/control/desktop_app.py b/apps/control/desktop_app.py
+index a62f770..80e464c 100644
+--- a/apps/control/desktop_app.py
++++ b/apps/control/desktop_app.py
+@@ -5,7 +5,7 @@ from pathlib import Path
+ import gi
+ gi.require_version('Gtk', '3.0')
+ from gi.repository import Gtk, Gdk, GLib, Gio, GdkPixbuf, Pango
+-import control, displays, i18n
++import anti_echo, control, displays, i18n
+ from i18n import _
+ from host_channel import Channel
+ 
+@@ -160,6 +160,8 @@ class App(Gtk.Application):
+         body.pack_start(sessions_panel, False, False, 0)
+         self.pending_id = None
+         GLib.timeout_add(500, self.poll_pending)
++        GLib.timeout_add_seconds(1, self.follow_echo)
++        self.connect('shutdown', lambda *_a: self.stop_echo())
+ 
+         self.message = Gtk.Label(xalign=0, margin=6, wrap=True); self.message.get_style_context().add_class('dim')
+         outer.pack_start(self.message, False, False, 0)
+@@ -676,6 +678,16 @@ class App(Gtk.Application):
+     def save_friends_perms(self, data):
+         control.atomic(self.friends_file(), json.dumps(data, indent=2, ensure_ascii=False) + '\n')
+ 
++    def publish_friends(self, then=None):
++        """Hand the rules to the daemon (it cannot read /home), then apply them to who is here."""
++        def done(code, output):
++            if code == 0:
++                self.request({'reload_perms': True}); self.tell(_('Permissions saved.'))
++            else:
++                self.tell(_('Permissions not applied: {}').format(last_line(output)))
++            if then: then()
++        background(['pkexec', HELPER, 'friends-sync'], done, 30)
++
+     def friends_page(self):
+         box = self.page(_('Friends'), 'friends')
+         header_row = Gtk.Box(spacing=12)
+@@ -706,6 +718,8 @@ class App(Gtk.Application):
+             gid = str(uid) if uid else name.lower()
+             if not gid or not name:
+                 continue
++            if uid and known.pop(name.lower(), None) is not None:
++                changed = True  # entry from before accounts were identified by number
+             if gid not in known:
+                 known[gid] = {'id': gid, 'name': name, 'perms': dict(default_perms)}
+                 changed = True
+@@ -742,8 +756,7 @@ class App(Gtk.Application):
+                 d[perm_key] = s.get_active()
+                 cur['default'] = d
+                 self.save_friends_perms(cur)
+-                self.request({'perms': {'keyboard': bool(d.get('keyboard', False)), 'mouse': bool(d.get('mouse', False)), 'gamepad': bool(d.get('gamepad', True))}})
+-                self.tell(_('Permissions saved.'))
++                self.publish_friends()
+             sw.connect('notify::active', on_toggle)
+             self.row(grid, row_idx, _(label), sw)
+ 
+@@ -775,6 +788,7 @@ class App(Gtk.Application):
+                     km.pop(friend_id, None)
+                     cur['known'] = km
+                     self.save_friends_perms(cur)
++                    self.publish_friends()
+                     self.fill_friends()
+                     self.tell(_('Client removed.'))
+                 rm = Gtk.Button(label=_('Remove')); rm.get_style_context().add_class('danger')
+@@ -794,10 +808,18 @@ class App(Gtk.Application):
+                             km[friend_id]['perms'] = p
+                             cur['known'] = km
+                             self.save_friends_perms(cur)
+-                            self.request({'perms': {'keyboard': bool(p.get('keyboard', False)), 'mouse': bool(p.get('mouse', False)), 'gamepad': bool(p.get('gamepad', True))}})
+-                            self.tell(_('Permissions saved.'))
++                            self.publish_friends()
+                     sw.connect('notify::active', on_friend_toggle)
+                     self.row(fgrid, row_idx, _(label), sw)
++                auto = Gtk.Switch(active=entry.get('auto') is True, halign=Gtk.Align.START)
++                auto.set_sensitive(fid.isdigit())
++                def on_auto(s, _p, friend_id=fid):
++                    cur = self.load_friends_perms()
++                    cur['known'][friend_id]['auto'] = s.get_active()
++                    self.save_friends_perms(cur)
++                    self.publish_friends()
++                auto.connect('notify::active', on_auto)
++                self.row(fgrid, 3, _('Join automatically'), auto)
+         self.friends_box.show_all()
+ 
+     # ---------- sessions ----------
+@@ -821,7 +843,8 @@ class App(Gtk.Application):
+             title = Gtk.Label(label=_('Connection request'), xalign=0)
+             title.get_style_context().add_class('heading')
+             card.pack_start(title, False, False, 0)
+-            sender = str(data.get('from') or _('Guest'))
++            sender = str(data.get('name') or data.get('from') or _('Guest'))
++            user_id = data.get('user_id')
+             id_lbl = Gtk.Label(label=sender, xalign=0, selectable=True)
+             id_lbl.set_line_wrap(True)
+             id_lbl.set_line_wrap_mode(Pango.WrapMode.CHAR)
+@@ -831,12 +854,23 @@ class App(Gtk.Application):
+             self.button(btns, _('Accept'), lambda a=aid: self.decide_guest(a, True), 'primary')
+             self.button(btns, _('Decline'), lambda a=aid: self.decide_guest(a, False), 'danger-btn')
+             card.pack_start(btns, False, False, 0)
++            if user_id:
++                self.button(card, _('Always accept'), lambda a=aid, u=str(user_id), n=sender: self.always_accept(a, u, n))
+             self.pending_box.pack_start(card, False, False, 0)
+             self.window.show_all()
+             self.window.present()
+         self.pending_box.show_all()
+         return True
+ 
++    def always_accept(self, attempt_id, user_id, name):
++        cur = self.load_friends_perms()
++        entry = cur.setdefault('known', {}).setdefault(user_id, {
++            'id': user_id, 'name': name,
++            'perms': dict(cur.get('default', {'keyboard': False, 'mouse': False, 'gamepad': True}))})
++        entry['auto'] = True
++        self.save_friends_perms(cur)
++        self.publish_friends(lambda: (self.decide_guest(attempt_id, True), self.fill_friends()))
++
+     def decide_guest(self, attempt_id, approve):
+         try:
+             Path('/run/lowlatd/decision.json').write_text(
+@@ -949,11 +983,7 @@ class App(Gtk.Application):
+         line = Gtk.Box(spacing=12); line.pack_start(Gtk.Label(label=_('Sync with my client')), False, False, 0); line.pack_start(switch, False, False, 0)
+         clip.pack_start(line, False, False, 0)
+ 
+-        echo = self.card(self.settings_box, _('Anti-echo mode (Discord)'), _('Creates a virtual sink so Discord stays only in your headphones while games go to Parsec.'))
+-        echo_sw = Gtk.Switch(active=self.echo_sink_active(), halign=Gtk.Align.START)
+-        echo_sw.connect('notify::active', lambda s, _p: self.toggle_echo_sink(s.get_active()))
+-        echo_line = Gtk.Box(spacing=12); echo_line.pack_start(Gtk.Label(label=_('Enable virtual audio sink')), False, False, 0); echo_line.pack_start(echo_sw, False, False, 0)
+-        echo.pack_start(echo_line, False, False, 0)
++        self.echo_card()
+ 
+         account = self.card(self.settings_box, _('Parsec account'), _('Sign in to make this PC reachable in Parsec.'))
+         line = Gtk.Box(spacing=10); account.pack_start(line, False, False, 0)
+@@ -980,20 +1010,72 @@ class App(Gtk.Application):
+         code, _out = run(['systemctl', '--user', 'enable' if active else 'disable', '--now', 'openparsec-clipboard.service'], 10)
+         self.tell(_('Clipboard updated.') if code == 0 else _('Could not change the clipboard.'))
+ 
+-    def echo_sink_active(self):
+-        code, out = run(['pactl', 'list', 'short', 'sinks'], 4)
+-        return code == 0 and 'parsec_audio' in out
++    def echo_state(self):
++        try:
++            data = json.loads((self.directory / 'anti-echo.json').read_text())
++            return data if isinstance(data, dict) else {}
++        except (OSError, ValueError):
++            return {}
++
++    def save_echo(self, state):
++        control.atomic(self.directory / 'anti-echo.json', json.dumps(state, indent=2) + '\n')
++
++    def follow_echo(self):
++        # shortcut: polls once a second, so a new stream of an excluded app can be sent for up to 1 s;
++        # follow `pactl subscribe` if that matters.
++        state = self.echo_state()
++        if state.get('enabled'):
++            real = state.get('real')
++            try:
++                anti_echo.tick(state)
++                if state.get('real') != real: self.save_echo(state)
++            except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
++                self.tell(_('Could not update audio sink: {}').format(error))
++        return True
+ 
+-    def toggle_echo_sink(self, active):
++    def stop_echo(self):
++        state = self.echo_state()
++        if state.get('enabled'):
++            try: anti_echo.disable(state)
++            except (OSError, RuntimeError, ValueError, subprocess.SubprocessError): pass
++
++    def set_echo(self, enabled):
+         if self.loading: return
+-        script = '/opt/open-parsec/scripts/parsec-audio-sink.sh'
+-        if not Path(script).exists():
+-            script = str(Path(__file__).resolve().parents[2] / 'scripts' / 'parsec-audio-sink.sh')
+-        argv = ['sh', script] if active else ['sh', script, '--off']
+-        code, out = run(argv, 10)
+-        self.tell(_('Virtual audio sink enabled.') if active and code == 0 else
+-                  _('Virtual audio sink disabled.') if not active and code == 0 else
+-                  _('Could not update audio sink: {}').format(last_line(out)))
++        state = self.echo_state(); state['enabled'] = enabled
++        try:
++            if enabled: anti_echo.tick(state)
++            else: anti_echo.disable(state)
++        except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
++            self.tell(_('Could not update audio sink: {}').format(error)); return
++        self.save_echo(state)
++        self.tell(_('Virtual audio sink enabled.') if enabled else _('Virtual audio sink disabled.'))
++
++    def set_excluded(self, app, excluded):
++        if self.loading or not app: return
++        state = self.echo_state(); apps = set(state.get('excluded', []))
++        apps.add(app) if excluded else apps.discard(app)
++        state['excluded'] = sorted(apps); self.save_echo(state); self.follow_echo()
++
++    def echo_card(self):
++        state = self.echo_state(); excluded = state.get('excluded', [])
++        card = self.card(self.settings_box, _('Anti-echo mode'), _('Apps switched on below stay in your headphones and are not sent to Parsec. An app appears here while it plays sound.'))
++        grid = Gtk.Grid(column_spacing=16, row_spacing=8); card.pack_start(grid, False, False, 0)
++        enable = Gtk.Switch(active=bool(state.get('enabled')), halign=Gtk.Align.START)
++        enable.connect('notify::active', lambda s, _p: self.set_echo(s.get_active()))
++        self.row(grid, 0, _('Enable virtual audio sink'), enable)
++        try: running = anti_echo.playing()
++        except (OSError, RuntimeError, ValueError, subprocess.SubprocessError): running = []
++        for line, app in enumerate(sorted(set(running) | set(excluded)), 1):
++            switch = Gtk.Switch(active=app in excluded, halign=Gtk.Align.START)
++            switch.connect('notify::active', lambda s, _p, a=app: self.set_excluded(a, s.get_active()))
++            self.row(grid, line, app, switch)
++        line = Gtk.Box(spacing=10); card.pack_start(line, False, False, 0)
++        entry = Gtk.Entry(placeholder_text=_('Program name'))
++        line.pack_start(entry, False, False, 0)
++        def add():
++            self.set_excluded(entry.get_text().strip(), True); self.fill_settings()
++        self.button(line, _('Add'), add)
++        self.button(line, _('Refresh'), self.fill_settings)
+ 
+     def open_parsec(self):
+         if Path('/usr/bin/parsecd').exists(): subprocess.Popen(['/usr/bin/parsecd'])
+diff --git a/apps/control/i18n.py b/apps/control/i18n.py
+index 40e6d62..f91b9e4 100644
+--- a/apps/control/i18n.py
++++ b/apps/control/i18n.py
+@@ -280,6 +280,11 @@ PORTUGUESE = {
+         'Nenhum convidado conectou ainda. Quem conectar neste host será salvo aqui automaticamente.',
+     'Client removed.': 'Cliente removido.',
+     'Connection request': 'Pedido de conexão',
++    'Always accept': 'Sempre aceitar', 'Join automatically': 'Entrar automaticamente',
++    'Permissions not applied: {}': 'Permissões não aplicadas: {}',
++    'Anti-echo mode': 'Modo anti-eco', 'Program name': 'Nome do programa', 'Add': 'Adicionar',
++    'Apps switched on below stay in your headphones and are not sent to Parsec. An app appears here while it plays sound.':
++        'Os apps ligados abaixo ficam só no seu fone e não vão para o Parsec. Um app aparece aqui enquanto toca som.',
+     'Accept': 'Aceitar', 'Decline': 'Recusar',
+     'Connection accepted.': 'Conexão aceita.',
+     'Connection declined.': 'Conexão recusada.',
+diff --git a/crates/daemon/src/app.rs b/crates/daemon/src/app.rs
+index 17e695f..299550a 100644
+--- a/crates/daemon/src/app.rs
++++ b/crates/daemon/src/app.rs
+@@ -375,6 +375,35 @@ pub(crate) fn on_message(
+ /// reason rather than as one.
+ const KICKED: i32 = 5;
+ 
++/// The owner's rules as last published by `openparsec-apply`, empty if none.
++pub(crate) fn friends_file() -> String {
++    std::fs::read_to_string("/etc/openparsec/friends-permissions.json").unwrap_or_default()
++}
++
++/// What one account may drive, and whether it is admitted without asking.
++///
++/// The account's own entry wins over `default`, which wins over `perms`.
++/// Account zero is an unnamed peer and is never admitted automatically.
++pub(crate) fn friend_rule(
++    file: &str,
++    user: u64,
++    mut perms: lowlat::inject::Permissions,
++) -> (lowlat::inject::Permissions, bool) {
++    let json: serde_json::Value = serde_json::from_str(file).unwrap_or_default();
++    let entry = (user != 0).then(|| &json["known"][user.to_string()]);
++    for rule in [Some(&json["default"]), entry.map(|e| &e["perms"])]
++        .into_iter()
++        .flatten()
++    {
++        let flag = |key: &str, was: bool| rule[key].as_bool().unwrap_or(was);
++        perms.keyboard = flag("keyboard", perms.keyboard);
++        perms.pointer = flag("mouse", perms.pointer);
++        perms.gamepad = flag("gamepad", perms.gamepad);
++    }
++    let auto = entry.is_some_and(|e| e["auto"].as_bool() == Some(true));
++    (perms, auto)
++}
++
+ /// Act on what a tray asked for, saying who asked.
+ ///
+ /// **The credentials are on the line, and nothing else gates on them yet.**
+@@ -384,6 +413,7 @@ const KICKED: i32 = 5;
+ pub(crate) fn on_action(
+     seam: &mut Admission,
+     settings: &Settings,
++    peers: &std::collections::HashMap<String, crate::Introduced>,
+     who: crate::channel::Peer,
+     body: &[u8],
+ ) {
+@@ -396,39 +426,35 @@ pub(crate) fn on_action(
+         }
+     }
+     if let Ok(json) = serde_json::from_slice::<serde_json::Value>(body) {
+-        if let Some(p) = json.get("perms") {
+-            let keyboard = p.get("keyboard").and_then(|v| v.as_bool()).unwrap_or(false);
+-            let mouse = p.get("mouse").and_then(|v| v.as_bool()).unwrap_or(false);
+-            let gamepad = p.get("gamepad").and_then(|v| v.as_bool()).unwrap_or(true);
+-            let perms = lowlat::inject::Permissions {
+-                keyboard,
+-                pointer: mouse,
+-                gamepad,
+-            };
+-            let _ = std::fs::write(
+-                "/etc/openparsec/friends-permissions.json",
+-                serde_json::json!({
+-                    "default": { "keyboard": keyboard, "mouse": mouse, "gamepad": gamepad }
+-                })
+-                .to_string(),
+-            );
++        // Carries no values: the rules come from the root-written file alone.
++        if json.get("reload_perms").is_some() {
++            let file = friends_file();
+             for guest in seam.guests() {
+                 if !guest.owner {
++                    let user = peers.get(&guest.attempt).map_or(0, |peer| peer.user_id);
++                    let perms = friend_rule(&file, user, guest.permissions).0;
+                     seam.set_permissions(guest.number, perms);
+                 }
+             }
+-            lowlat_common::log_info!(
+-                "lowlatd: live perms updated by {by}: keyboard={keyboard} mouse={mouse} gamepad={gamepad}"
+-            );
++            lowlat_common::log_info!("lowlatd: permissions reloaded, asked by {by}");
+         }
+-        if let Some(id) = json.get("approve").and_then(|v| v.as_str()) {
++        // The socket is open to every local user; admitting somebody is the owner's call.
++        let owner = std::env::var("OPEN_PARSEC_OWNER_UID")
++            .ok()
++            .and_then(|v| v.parse::<u32>().ok())
++            == Some(who.uid);
++        if let Some(id) = json
++            .get("approve")
++            .and_then(|v| v.as_str())
++            .filter(|_| owner)
++        {
+             let _ = std::fs::write(
+                 "/run/lowlatd/decision.json",
+                 serde_json::json!({ "attempt_id": id, "approved": true }).to_string(),
+             );
+             lowlat_common::log_info!("lowlatd: guest {id} approved by {by}");
+         }
+-        if let Some(id) = json.get("deny").and_then(|v| v.as_str()) {
++        if let Some(id) = json.get("deny").and_then(|v| v.as_str()).filter(|_| owner) {
+             let _ = std::fs::write(
+                 "/run/lowlatd/decision.json",
+                 serde_json::json!({ "attempt_id": id, "approved": false }).to_string(),
+@@ -507,6 +533,7 @@ pub(crate) fn state(
+                 "id": guest.number,
+                 "owner": guest.owner,
+                 "name": peers.get(&guest.attempt).map_or("", |peer| peer.name.as_str()),
++                "userID": peers.get(&guest.attempt).map_or(0, |peer| peer.user_id),
+                 "connected": established.contains(&guest.attempt),
+             })
+         })
+@@ -1038,6 +1065,19 @@ fn apply(seam: &mut Admission, body: &[u8], video: &Video, listed: &[Selectable]
+ 
+ #[cfg(test)]
+ mod tests {
++    #[test]
++    fn a_friend_rule_admits_only_the_named_account() {
++        let file =
++            r#"{"default":{"keyboard":false},"known":{"7":{"auto":true,"perms":{"mouse":false}}}}"#;
++        let all = lowlat::inject::Permissions::default();
++        let (perms, auto) = super::friend_rule(file, 7, all);
++        assert!(auto && !perms.keyboard && !perms.pointer && perms.gamepad);
++        let (perms, auto) = super::friend_rule(file, 8, all);
++        assert!(!auto && !perms.keyboard && perms.pointer);
++        assert!(!super::friend_rule(r#"{"known":{"0":{"auto":true}}}"#, 0, all).1);
++        assert!(!super::friend_rule("not json", 7, all).1);
++    }
++
+     use super::*;
+ 
+     fn one_guest() -> lowlat::admission::GuestInfo {
+diff --git a/crates/daemon/src/main.rs b/crates/daemon/src/main.rs
+index 3e70699..5229ff1 100644
+--- a/crates/daemon/src/main.rs
++++ b/crates/daemon/src/main.rs
+@@ -769,6 +769,8 @@ struct Introduced {
+     from: String,
+     /// The account's name, or empty for a peer the service did not name.
+     name: String,
++    /// The account's number, or zero for a peer the service did not number.
++    user_id: u64,
+ }
+ 
+ /// Where the clipboard thread writes, when there is a service to write to.
+@@ -1351,6 +1353,7 @@ async fn session_loop(
+                             Introduced {
+                                 from: offer.from.clone(),
+                                 name: offer.user.name.clone(),
++                                user_id: offer.user.id,
+                             },
+                         );
+ 
+@@ -1378,7 +1381,14 @@ async fn session_loop(
+                                 gamepad: offer.permissions.gamepad,
+                             };
+                             let mut approved = true;
+-                            if !offer.is_owner {
++                            let auto = app::friend_rule(&app::friends_file(), offer.user.id, perms).1;
++                            if auto && !offer.is_owner {
++                                lowlat_common::log_info!(
++                                    "lowlatd: guest {} admitted automatically",
++                                    offer.from
++                                );
++                            }
++                            if !offer.is_owner && !auto {
+                                 let pending_path = "/run/lowlatd/pending.json";
+                                 let decision_path = "/run/lowlatd/decision.json";
+                                 let _ = std::fs::remove_file(decision_path);
+@@ -1406,6 +1416,8 @@ async fn session_loop(
+                                     serde_json::json!({
+                                         "attempt_id": offer.attempt_id,
+                                         "from": offer.from,
++                                        "name": offer.user.name,
++                                        "user_id": offer.user.id,
+                                     })
+                                     .to_string(),
+                                 );
+@@ -1456,22 +1468,9 @@ async fn session_loop(
+                             if !approved {
+                                 Some("Parsec OLE: connection declined or timed out".to_string())
+                             } else {
++                                // Read after the decision: "always accept" writes it first.
+                                 if !offer.is_owner {
+-                                    if let Ok(text) = std::fs::read_to_string("/etc/openparsec/friends-permissions.json") {
+-                                        if let Ok(json) = serde_json::from_str::<serde_json::Value>(&text) {
+-                                            if let Some(d) = json.get("default") {
+-                                                if let Some(v) = d.get("keyboard").and_then(|x| x.as_bool()) {
+-                                                    perms.keyboard = v;
+-                                                }
+-                                                if let Some(v) = d.get("mouse").and_then(|x| x.as_bool()) {
+-                                                    perms.pointer = v;
+-                                                }
+-                                                if let Some(v) = d.get("gamepad").and_then(|x| x.as_bool()) {
+-                                                    perms.gamepad = v;
+-                                                }
+-                                            }
+-                                        }
+-                                    }
++                                    perms = app::friend_rule(&app::friends_file(), offer.user.id, perms).0;
+                                 }
+                                 seam.new_attempt(&offer.attempt_id, Peer {
+                                     ufrag: offer.data.creds.ice_ufrag,
+@@ -1656,7 +1655,7 @@ async fn session_loop(
+                     app::clipboard_to_guests(seam, settings, text.as_bytes());
+                 }
+             } else {
+-                app::on_action(seam, settings, who, &asked);
++                app::on_action(seam, settings, peers, who, &asked);
+             }
+         }
+         // **Said on every pass while somebody is looking, and sent on
+diff --git a/packaging/openparsec/openparsec-apply b/packaging/openparsec/openparsec-apply
+index 28f567f..c9b0517 100755
+--- a/packaging/openparsec/openparsec-apply
++++ b/packaging/openparsec/openparsec-apply
+@@ -291,12 +291,21 @@ def list_friends():
+ def sync_permissions(uid):
+     src = os.path.join(pwd.getpwuid(uid).pw_dir, ".config/openparsec/friends-permissions.json")
+     dst = "/etc/openparsec/friends-permissions.json"
+-    if not os.path.isfile(src):
+-        return
++    # No symlinks, owner's regular file only: this is read as root and published world-readable.
+     try:
+-        data = json.loads(open(src, "rb").read(LIMIT))
+-    except (OSError, ValueError):
++        handle = os.open(src, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
++    except FileNotFoundError:
+         return
++    except OSError as error:
++        fail(f"permissions unreadable ({error.strerror})")
++    with os.fdopen(handle, "rb") as stream:
++        info = os.fstat(stream.fileno())
++        if not stat.S_ISREG(info.st_mode) or info.st_uid != uid or info.st_size > LIMIT:
++            fail("permissions file refused")
++        try:
++            data = json.loads(stream.read(LIMIT))
++        except (ValueError, UnicodeError):
++            fail("invalid permissions")
+     fd, tmp = tempfile.mkstemp(prefix=".perms-", dir=os.path.dirname(dst))
+     try:
+         with os.fdopen(fd, "w") as stream:
+@@ -316,7 +325,7 @@ def systemctl(verb):
+ 
+ 
+ def main():
+-    verbs = ("apply", "restart", "start", "stop", "friends")
++    verbs = ("apply", "restart", "start", "stop", "friends", "friends-sync")
+     if len(sys.argv) >= 3 and sys.argv[1] == "modes":
+         caller()
+         custom_modes(sys.argv[2], sys.argv[3:])
+@@ -327,6 +336,9 @@ def main():
+     if sys.argv[1] == "friends":
+         list_friends()
+         return
++    if sys.argv[1] == "friends-sync":
++        sync_permissions(uid)
++        return
+     if sys.argv[1] == "apply":
+         write(environment(checked(read_settings(uid), uid)))
+         sync_permissions(uid)
+diff --git a/scripts/install-openparsec.sh b/scripts/install-openparsec.sh
+index 5c3738d..316c6ed 100755
+--- a/scripts/install-openparsec.sh
++++ b/scripts/install-openparsec.sh
+@@ -24,8 +24,8 @@ for binary in open-parsecd open-parsec-probe; do
+     mv "/opt/open-parsec/bin/$binary.new" "/opt/open-parsec/bin/$binary"
+ done
+ install -m 755 open-parsec /opt/open-parsec/
+-install -m 755 scripts/parsec-audio-sink.sh /opt/open-parsec/scripts/
+-install -m 644 apps/control/displays.py apps/control/i18n.py apps/control/clipboard_gnome.py apps/control/gnome_mode.py apps/control/desktop_icons.py apps/control/desktop_app.py apps/control/host_channel.py apps/control/control.py apps/control/index.html apps/control/app.js apps/control/style.css apps/control/theme.css /opt/open-parsec/apps/control/
++rm -f /opt/open-parsec/scripts/parsec-audio-sink.sh
++install -m 644 apps/control/displays.py apps/control/i18n.py apps/control/clipboard_gnome.py apps/control/gnome_mode.py apps/control/desktop_icons.py apps/control/desktop_app.py apps/control/host_channel.py apps/control/control.py apps/control/anti_echo.py apps/control/index.html apps/control/app.js apps/control/style.css apps/control/theme.css /opt/open-parsec/apps/control/
+ install -d /opt/open-parsec/apps/control/assets
+ install -m 644 apps/control/assets/* /opt/open-parsec/apps/control/assets/
+ install -d /usr/share/icons/hicolor/256x256/apps
+diff --git a/scripts/parsec-audio-sink.sh b/scripts/parsec-audio-sink.sh
+deleted file mode 100755
+index 06d6999..0000000
+--- a/scripts/parsec-audio-sink.sh
++++ /dev/null
+@@ -1,23 +0,0 @@
+-#!/bin/sh
+-# Parsec OLE - Modo Anti-Eco (Discord) para PipeWire/PulseAudio
+-# Uso:
+-#   sh scripts/parsec-audio-sink.sh       # ativa o sink virtual parsec_audio
+-#   sh scripts/parsec-audio-sink.sh --off # desativa e limpa
+-set -eu
+-
+-if [ "${1:-}" = "--off" ]; then
+-    pactl unload-module module-loopback 2>/dev/null || true
+-    pactl unload-module module-null-sink 2>/dev/null || true
+-    echo "Sink virtual desativado."
+-    exit 0
+-fi
+-
+-# Cria sink virtual dedicado ao que sera transmitido pelo Parsec OLE
+-pactl load-module module-null-sink sink_name=parsec_audio sink_properties=device.description="Parsec_Audio_(Jogos)" >/dev/null
+-# Encaminha esse audio para o seu fone padrao para voce ouvir normalmente
+-pactl load-module module-loopback source=parsec_audio.monitor sink=@DEFAULT_SINK@ latency_msec=10 >/dev/null
+-
+-echo "OK: Sink 'Parsec_Audio_(Jogos)' criado."
+-echo "1. Deixe o Discord no seu FONE normal."
+-echo "2. No pavucontrol (Reproducao), mande apenas os jogos/apps para 'Parsec_Audio_(Jogos)'."
+-echo "3. O Parsec OLE capturara SOMENTE 'parsec_audio.monitor' — zero eco no Discord!"
